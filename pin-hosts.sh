@@ -2,6 +2,8 @@
 # pin-hosts.sh - pin a domain's IPs (e.g. the REALITY dest www.apple.com) in /etc/hosts,
 # so Xray stops sending a DNS query for it on every inbound connection.
 #
+#  * pins IPv4 only: with only A entries in /etc/hosts, Go/Xray never dials the domain over IPv6,
+#    which is flaky on some servers
 #  * resolves through the upstream DNS servers, never through /etc/hosts or a local
 #    stub that reads it (systemd-resolved and dnsmasq both answer from /etc/hosts)
 #  * keeps only IPs that complete a verified TLS 1.3 handshake for the domain (no proxy, no ~/.curlrc)
@@ -20,7 +22,7 @@ set -uo pipefail
 export LC_ALL=C
 umask 022
 
-VERSION=1.2.1
+VERSION=1.3.0
 REPO_RAW=${PIN_HOSTS_URL:-https://raw.githubusercontent.com/xmohammad1/pin-hosts/main/pin-hosts.sh}
 SELF=/usr/local/sbin/pin-hosts.sh
 CONF=/etc/pin-hosts.conf
@@ -34,10 +36,8 @@ END_RE="^# END $TAG[[:space:]]*\$"
 
 # defaults; /etc/pin-hosts.conf overrides them
 DOMAINS="www.apple.com" # space-separated; add :port when the TLS service is not on 443
-KEEP=2          # IPs kept per address family (1-99)
-PREFER=6        # family listed first (6 or 4); Go/Xray dials the first listed family first
-IPV6=auto       # auto | on | off
-RESOLVER=auto   # auto = the system's upstream DNS servers, or a list like "185.12.64.1 8.8.8.8"
+KEEP=2          # IPv4 addresses kept per domain (1-99)
+RESOLVER=auto  # auto = the system's upstream DNS servers, or a list like "185.12.64.1 8.8.8.8"
 CONTAINERS=auto # auto = every running host-network container | none | "name1 name2"
 INTERVAL=60     # minutes between refreshes: 1-30 dividing 60, or 60, 120, 180, 240, 360, 480, 720, 1440
 TLS_MIN=1.3     # lowest TLS version an IP must speak (REALITY needs 1.3)
@@ -105,8 +105,6 @@ validate_conf() { # normalizes DOMAINS; logs the problem and returns 1 when a se
   list=$(parse_domains "$DOMAINS") || { log "ERROR DOMAINS='$DOMAINS' is not a valid domain list"; return 1; }
   DOMAINS=$list
   [[ $KEEP =~ ^[1-9][0-9]?$ ]] || { log "ERROR KEEP must be 1-99, got '$KEEP'"; return 1; }
-  [[ $PREFER == 4 || $PREFER == 6 ]] || { log "ERROR PREFER must be 4 or 6, got '$PREFER'"; return 1; }
-  [[ $IPV6 == auto || $IPV6 == on || $IPV6 == off ]] || { log "ERROR IPV6 must be auto, on or off, got '$IPV6'"; return 1; }
   [[ $TLS_MIN == 1.2 || $TLS_MIN == 1.3 ]] || { log "ERROR TLS_MIN must be 1.2 or 1.3, got '$TLS_MIN'"; return 1; }
   [[ $RETRY_DELAY =~ ^[0-9]{1,3}$ ]] || { log "ERROR RETRY_DELAY must be 0-999 seconds, got '$RETRY_DELAY'"; return 1; }
   if ! [[ $INTERVAL =~ ^[1-9][0-9]{0,3}$ ]] ||
@@ -146,9 +144,7 @@ write_conf() {
   cat > "$tmp" <<EOF
 # $TAG settings. After editing run: $SELF update   (after changing INTERVAL: $SELF install)
 DOMAINS="$DOMAINS"   # space-separated, add :port when the TLS service is not on 443
-KEEP=$KEEP           # IPs kept per address family (1-99)
-PREFER=$PREFER         # address family listed first: 6 or 4
-IPV6=$IPV6        # auto | on | off
+KEEP=$KEEP           # IPv4 addresses kept per domain (1-99); only IPv4 is pinned
 RESOLVER="$RESOLVER"   # auto, or DNS servers like "185.12.64.1 8.8.8.8"
 CONTAINERS="$CONTAINERS" # auto (running host-network containers) | none | "name1 name2"
 INTERVAL=$INTERVAL      # minutes: 1-30 dividing 60, or 60, 120, 180, 240, 360, 480, 720, 1440
@@ -162,16 +158,6 @@ EOF
 
 # ---------- DNS + health check ----------
 
-v6_route() { # the server has an IPv6 default route
-  if command -v ip >/dev/null 2>&1; then
-    ip -6 route get 2001:4860:4860::8888 >/dev/null 2>&1
-  else
-    awk '$1 == "00000000000000000000000000000000" && $2 == "00" { f = 1 } END { exit !f }' /proc/net/ipv6_route 2>/dev/null
-  fi
-}
-
-have_v6() { case $IPV6 in on) return 0 ;; off) return 1 ;; esac; v6_route; }
-
 resolvers() { # upstream DNS servers to ask, in order (loopback stubs skipped: they may answer from /etc/hosts)
   local f
   if [ "$RESOLVER" != auto ]; then printf '%s\n' $RESOLVER; return; fi
@@ -180,17 +166,16 @@ resolvers() { # upstream DNS servers to ask, in order (loopback stubs skipped: t
       [ -r "$f" ] && awk '$1 == "nameserver" && $2 !~ /^(127\.|0\.0\.0\.0$|::1$)/ {print $2}' "$f"
     done
     printf '%s\n' 8.8.8.8 1.1.1.1   # fallback; 8.8.8.8 sends EDNS client-subnet, so the CDN still maps by location
-    v6_route && printf '%s\n' 2001:4860:4860::8888 2606:4700:4700::1111
   } | awk '!seen[$0]++'
 }
 
-resolve() { # $1 domain, $2 A|AAAA -> up to 8 IPs from the first server that answers; status 1 if none answered
+resolve() { # $1 domain -> up to 8 IPv4 addresses (A records) from the first server that answers; status 1 if none answered
   local s out
   for s in $(resolvers); do
-    out=$(dig +noall +comments +answer +time=2 +tries=1 "@$s" "$1" "$2" 2>/dev/null) || continue
+    out=$(dig +noall +comments +answer +time=2 +tries=1 "@$s" "$1" A 2>/dev/null) || continue
     case $(sed -n 's/.*status: \([A-Z]*\).*/\1/p' <<<"$out" | head -n 1) in
-      NOERROR|NXDOMAIN)   # a real answer, even an empty one (no AAAA): no need to ask the next server
-        awk -v t="$2" '$1 !~ /^;/ && $4 == t {print $5}' <<<"$out" | awk '!seen[$0]++' | head -n 8
+      NOERROR|NXDOMAIN)   # a real answer, even an empty one: no need to ask the next server
+        awk '$1 !~ /^;/ && $4 == "A" && $5 ~ /^[0-9]+(\.[0-9]+){3}$/ {print $5}' <<<"$out" | awk '!seen[$0]++' | head -n 8
         return 0 ;;
     esac
   done
@@ -221,7 +206,7 @@ check_ips() { # $1 domain, $2 port, then IPs -> "<tls|tcp|down> <seconds> <ip>" 
   rm -rf "$dir"
 }
 
-pick_from() { # $1 check results, $2 fresh DNS IPs, $3 pinned IPs (one family) -> up to $KEEP verified IPs
+pick_from() { # $1 check results, $2 fresh DNS IPs, $3 pinned IPs -> up to $KEEP verified IPs
   # fresh DNS answers first, then old pins, each by handshake time; the same set as now keeps its order (no rewrite)
   local picked
   picked=$(FRESH="$2" OLD="$3" awk '
@@ -256,29 +241,28 @@ current_ips() { # IPs pinned now for domain $1
 }
 
 build_block() { # prints the new managed block
-  local e d p f4 f6 r4 r6 o4 o6 all res v4 v6 ip
+  # IPv4 only. When /etc/hosts has an entry for a name, Go/Xray uses just that entry and never asks DNS for AAAA,
+  # so the domain is dialed over IPv4 even on servers with a flaky IPv6 route. IPv6 pins of older versions are dropped.
+  local e d p fresh old rc all res ips ip
   echo "# BEGIN $TAG - managed by $SELF (settings: $CONF)"
   for e in $DOMAINS; do
     d=${e%%:*}; p=$(port_of "$e")
-    o4=$(current_ips "$d" | grep -v : | awk '!seen[$0]++')
-    o6=$(current_ips "$d" | grep : | awk '!seen[$0]++')
-    f4=$(resolve "$d" A); r4=$?
-    f6=""; r6=1
-    if have_v6; then f6=$(resolve "$d" AAAA); r6=$?; else o6=""; fi
-    all=$(printf '%s\n' $f4 $o4 $f6 $o6 | awk 'NF && !seen[$0]++')
+    old=$(current_ips "$d" | grep -v : | awk '!seen[$0]++')
+    fresh=$(resolve "$d"); rc=$?
+    all=$(printf '%s\n' $fresh $old | awk 'NF && !seen[$0]++')
     res=$(check_ips "$d" "$p" $all)
-    v4=$(pick_from "$res" "$f4" "$o4"); v6=$(pick_from "$res" "$f6" "$o6")
-    if [ -z "$v4$v6" ] && [ -n "$o4$o6" ] && [ "$RETRY_DELAY" -gt 0 ]; then
+    ips=$(pick_from "$res" "$fresh" "$old")
+    if [ -z "$ips" ] && [ -n "$old" ] && [ "$RETRY_DELAY" -gt 0 ]; then
       log "WARN $d: no IP passed the TLS check, checking again in ${RETRY_DELAY}s"
       sleep "$RETRY_DELAY"
       res=$(check_ips "$d" "$p" $all)
-      v4=$(pick_from "$res" "$f4" "$o4"); v6=$(pick_from "$res" "$f6" "$o6")
+      ips=$(pick_from "$res" "$fresh" "$old")
     fi
-    if [ -z "$v4$v6" ]; then
-      if [ -z "$o4$o6" ]; then
-        log "WARN $d: no IP passed the TLS check on port $p; $d is left to DNS"
+    if [ -z "$ips" ]; then
+      if [ -z "$old" ]; then
+        log "WARN $d: no IPv4 address passed the TLS check on port $p; $d is left to DNS"
         continue
-      elif [ "$r4" != 0 ] && [ "$r6" != 0 ]; then
+      elif [ "$rc" != 0 ]; then
         log "WARN $d: DNS failed and no pinned IP passed the TLS check; keeping the old entries"
       elif ! grep -qE '^(tls|tcp) ' <<<"$res"; then
         log "WARN $d: no IP is reachable at all (network problem?); keeping the old entries"
@@ -286,10 +270,9 @@ build_block() { # prints the new managed block
         log "WARN $d: IPs are reachable but none passed the TLS $TLS_MIN check on port $p; not pinned, Xray uses DNS for it"
         continue
       fi
-      v4=$o4; v6=$o6
+      ips=$old
     fi
-    if [ "$PREFER" = 4 ]; then set -- $v4 $v6; else set -- $v6 $v4; fi
-    for ip; do printf '%-40s %s\n' "$ip" "$d"; done
+    for ip in $ips; do printf '%-15s %s\n' "$ip" "$d"; done
   done
   echo "# END $TAG"
 }
@@ -571,7 +554,7 @@ cmd_status() {
   need_tmp
   echo "version  : $VERSION"
   validate_conf || echo "settings : INVALID - fix $CONF (see the error above)"
-  echo "settings : DOMAINS='$DOMAINS' KEEP=$KEEP PREFER=$PREFER IPV6=$IPV6 RESOLVER=$RESOLVER" \
+  echo "settings : DOMAINS='$DOMAINS' KEEP=$KEEP (IPv4 only) RESOLVER=$RESOLVER" \
        "CONTAINERS=$CONTAINERS INTERVAL=$INTERVAL TLS_MIN=$TLS_MIN RETRY_DELAY=$RETRY_DELAY"
   echo "DNS used : $(resolvers | tr '\n' ' ')"
   echo "$HOSTS_FILE:"
